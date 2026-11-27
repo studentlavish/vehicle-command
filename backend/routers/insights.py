@@ -8,7 +8,8 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.responses import StreamingResponse
 
 import analytics
-from core import (APP_TZ, RETENTION_DAYS, ROLE_ADMIN_MANAGER, apply_range_query, db, get_current_user, now_utc,
+import report_export
+from core import (APP_TZ, _batch_master_map, RETENTION_DAYS, ROLE_ADMIN_MANAGER, apply_range_query, db, get_current_user, now_utc,
                   range_bounds, require_roles, serialize_session_with_master, start_of_day)
 from routers.vehicles import normalize_plate
 
@@ -140,6 +141,10 @@ async def analytics_overview(user: dict = Depends(get_current_user)):
 
 
 # ===================== Reports / Exports =====================
+REPORT_TITLES = {"daily": "Daily report", "weekly": "Weekly report", "monthly": "Monthly report"}
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
 def _rows_to_csv(rows: List[Dict[str, Any]]) -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -154,100 +159,56 @@ def _rows_to_csv(rows: List[Dict[str, Any]]) -> bytes:
     return buf.getvalue().encode()
 
 
-def _rows_to_xlsx(rows: List[Dict[str, Any]], title: str) -> bytes:
-    from openpyxl import Workbook
-    wb = Workbook()
-    ws = wb.active
-    ws.title = title[:31]
-    ws.append(["Vehicle #", "Owner", "Contact", "Model", "Entry", "Exit", "Duration (s)", "Status", "Visit Date", "Entry Camera", "Exit Camera"])
-    for r in rows:
-        ws.append([
-            r.get("vehicle_number", ""), r.get("owner_name", ""), r.get("contact_number", ""),
-            r.get("vehicle_model", ""), r.get("entry_time", "") or "", r.get("exit_time", "") or "",
-            r.get("duration_seconds", "") or "", r.get("status", ""),
-            r.get("visit_date", ""), r.get("entry_camera", ""), r.get("exit_camera", ""),
-        ])
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
-
-
-def _rows_to_pdf(rows: List[Dict[str, Any]], title: str) -> bytes:
-    from reportlab.lib.pagesizes import A4, landscape
-    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.lib import colors
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=landscape(A4))
-    styles = getSampleStyleSheet()
-    data = [["Vehicle #", "Owner", "Contact", "Entry", "Exit", "Duration", "Status"]]
-    for r in rows:
-        data.append([
-            r.get("vehicle_number", ""),
-            r.get("owner_name", ""),
-            r.get("contact_number", ""),
-            (r.get("entry_time") or "")[:16],
-            (r.get("exit_time") or "")[:16] or "—",
-            _fmt_duration(r.get("duration_seconds")),
-            r.get("status", ""),
-        ])
-    tbl = Table(data, repeatRows=1)
-    tbl.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2563EB")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
-        ("FONTSIZE", (0, 0), (-1, -1), 9),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.whitesmoke, colors.white]),
-    ]))
-    doc.build([Paragraph(title, styles["Title"]), Spacer(1, 12), tbl])
-    return buf.getvalue()
-
-
-def _fmt_duration(seconds):
-    if not seconds or seconds <= 0:
-        return "—"
-    seconds = int(seconds)
-    h = seconds // 3600
-    m = (seconds % 3600) // 60
-    if h and m:
-        return f"{h}h {m}m"
-    if h:
-        return f"{h}h"
-    return f"{m}m"
-
-
-def _report_query(period: str) -> Dict[str, Any]:
-    n = now_utc()
-    start = n - timedelta(days=365)  # explicit default so `start` is always defined
+def _report_start(period: str, n: datetime) -> datetime:
     if period == "daily":
-        start = start_of_day(n)
-    elif period == "weekly":
-        start = n - timedelta(days=7)
-    elif period == "monthly":
-        start = n - timedelta(days=30)
-    return {"entry_time": {"$gte": start.isoformat()}}
+        return start_of_day(n)
+    if period == "weekly":
+        return n - timedelta(days=7)
+    if period == "monthly":
+        return n - timedelta(days=30)
+    return n - timedelta(days=365)
+
+
+async def _load_rows(query: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every matching visit (no silent truncation), joined with its vehicle master in one lookup."""
+    docs = [d async for d in db.visit_sessions.find(query).sort("entry_time", -1)]
+    masters = await _batch_master_map(docs)
+    return [await serialize_session_with_master(d, masters.get(d["vehicle_number"], {})) for d in docs]
+
+
+async def _previous_count(query: Dict[str, Any], start: Optional[datetime], end: Optional[datetime]) -> Optional[int]:
+    """Visits in the equally long period just before this one (for the "vs previous" figure)."""
+    if not start or not end:
+        return None
+    prev = {k: v for k, v in query.items() if k != "entry_time"}
+    prev["entry_time"] = {"$gte": (start - (end - start)).isoformat(), "$lt": start.isoformat()}
+    return await db.visit_sessions.count_documents(prev)
+
+
+async def _export_response(rows, fmt: str, filename: str, title: str, scope: str, start, end, previous):
+    if fmt == "csv":
+        return StreamingResponse(io.BytesIO(_rows_to_csv(rows)), media_type="text/csv",
+                                 headers={"Content-Disposition": f"attachment; filename={filename}.csv"})
+    if fmt not in ("xlsx", "pdf"):
+        raise HTTPException(status_code=400, detail="Invalid format. Use csv, xlsx, or pdf.")
+    summary = report_export.summarize(rows, APP_TZ, start, end, now_utc(), previous_visits=previous)
+    if fmt == "xlsx":
+        data, mime = report_export.build_xlsx(summary, title, scope), XLSX_MIME
+    else:
+        data, mime = report_export.build_pdf(summary, title, scope), "application/pdf"
+    return StreamingResponse(io.BytesIO(data), media_type=mime,
+                             headers={"Content-Disposition": f"attachment; filename={filename}.{fmt}"})
 
 
 @router.get("/reports/export")
 async def export_report(period: str = "daily", format: str = "csv", user: dict = Depends(get_current_user)):
-    # No silent truncation — iterate the cursor to include every matching row.
-    rows: list = []
-    async for d in db.visit_sessions.find(_report_query(period)).sort("entry_time", -1):
-        rows.append(await serialize_session_with_master(d))
-    filename_base = f"rdx_report_{period}_{now_utc().strftime('%Y%m%d_%H%M%S')}"
-    if format == "csv":
-        return StreamingResponse(io.BytesIO(_rows_to_csv(rows)), media_type="text/csv",
-                                 headers={"Content-Disposition": f"attachment; filename={filename_base}.csv"})
-    if format == "xlsx":
-        return StreamingResponse(io.BytesIO(_rows_to_xlsx(rows, f"{period.capitalize()} Report")),
-                                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                 headers={"Content-Disposition": f"attachment; filename={filename_base}.xlsx"})
-    if format == "pdf":
-        return StreamingResponse(io.BytesIO(_rows_to_pdf(rows, f"RDX Car Showroom — {period.capitalize()} Report")),
-                                 media_type="application/pdf",
-                                 headers={"Content-Disposition": f"attachment; filename={filename_base}.pdf"})
-    raise HTTPException(status_code=400, detail="Invalid format. Use csv, xlsx, or pdf.")
+    n = now_utc()
+    start = _report_start(period, n)
+    query: Dict[str, Any] = {"entry_time": {"$gte": start.isoformat()}}
+    rows = await _load_rows(query)
+    previous = await _previous_count(query, start, n) if format != "csv" else None
+    return await _export_response(rows, format, f"vasu_report_{period}_{n.strftime('%Y%m%d_%H%M%S')}",
+                                  REPORT_TITLES.get(period, "Activity report"), "All vehicles", start, n, previous)
 
 
 @router.get("/visits/export")
@@ -262,27 +223,12 @@ async def export_visits(
     start, end = range_bounds(range, from_, to)
     query: Dict[str, Any] = {}
     apply_range_query(query, start, end, field="entry_time")
-    title_suffix = "All Vehicles"
+    scope = "All vehicles"
     if vehicle_number:
         vn = normalize_plate(vehicle_number)
         query["vehicle_number"] = vn
-        title_suffix = vn
-    # No silent truncation — stream every matching row from the cursor.
-    rows: list = []
-    async for d in db.visit_sessions.find(query).sort("entry_time", -1):
-        rows.append(await serialize_session_with_master(d))
-    filename = f"rdx_visits_{(vehicle_number or 'all').replace(' ', '')}_{now_utc().strftime('%Y%m%d_%H%M%S')}"
-    if format == "csv":
-        return StreamingResponse(io.BytesIO(_rows_to_csv(rows)), media_type="text/csv",
-                                 headers={"Content-Disposition": f"attachment; filename={filename}.csv"})
-    if format == "xlsx":
-        return StreamingResponse(io.BytesIO(_rows_to_xlsx(rows, "Visit History")),
-                                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                 headers={"Content-Disposition": f"attachment; filename={filename}.xlsx"})
-    if format == "pdf":
-        return StreamingResponse(io.BytesIO(_rows_to_pdf(rows, f"RDX Visit History — {title_suffix}")),
-                                 media_type="application/pdf",
-                                 headers={"Content-Disposition": f"attachment; filename={filename}.pdf"})
-    raise HTTPException(status_code=400, detail="Invalid format")
-
-
+        scope = f"Vehicle {vn}"
+    rows = await _load_rows(query)
+    previous = await _previous_count(query, start, end) if format != "csv" else None
+    filename = f"vasu_visits_{(vehicle_number or 'all').replace(' ', '')}_{now_utc().strftime('%Y%m%d_%H%M%S')}"
+    return await _export_response(rows, format, filename, "Visit history", scope, start, end, previous)

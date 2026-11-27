@@ -11,9 +11,9 @@ import { toISODate } from "@/lib/time";
 import { FORMATS } from "@/lib/exports";
 
 const PERIODS = [
-  { key: "daily", label: "Daily report", desc: "Vehicle activity in the last 24 hours.", icon: CalendarDays },
-  { key: "weekly", label: "Weekly report", desc: "Rolling 7-day summary of entries and exits.", icon: CalendarRange },
-  { key: "monthly", label: "Monthly report", desc: "Full 30-day activity log.", icon: Calendar },
+  { key: "daily", label: "Daily report", desc: "Today's activity since midnight, hour by hour.", icon: CalendarDays },
+  { key: "weekly", label: "Weekly report", desc: "Last 7 days, day by day, with busy hours.", icon: CalendarRange },
+  { key: "monthly", label: "Monthly report", desc: "Last 30 days with trends and the full visit log.", icon: Calendar },
 ];
 
 
@@ -54,7 +54,7 @@ export default function Reports() {
 
   return (
     <div className="space-y-6" data-testid="reports-page">
-      <PageHeader icon={FileBarChart} title="Reports" description="Generate and download showroom activity reports." />
+      <PageHeader icon={FileBarChart} title="Reports" description="PDF and Excel reports include key figures and charts. CSV has the raw visit data." />
 
       <div className="grid gap-4 md:grid-cols-3">
         {PERIODS.map((p) => (
