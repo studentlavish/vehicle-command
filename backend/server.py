@@ -39,7 +39,7 @@ import test_drives
 from core import RETENTION_DAYS  # noqa: F401,E402  (re-exported: callers read server.RETENTION_DAYS)
 from core import ADMIN_EMAIL, ADMIN_PASSWORD, APP_TZ, JWT_ALG, JWT_SECRET, ROLE_ADMIN_MANAGER, ROLE_ADMIN_ONLY, ROLE_ALL, SERVER_STARTED_AT, client, db, hash_password, logger, mongo_url, now_utc, require_roles
 from routers.admin import RETENTION_ENABLED, purge_expired_sessions
-from routers.cameras import _forget_camera_source, restore_direct_cameras
+from routers.cameras import _forget_camera_source, agent_reading, restore_direct_cameras
 import backup_utils
 from routers.vehicles import MAX_VISIT_HOURS
 from routers.whatsapp import _build_daily_summary_text, _twilio_config
@@ -49,12 +49,16 @@ api = APIRouter(prefix="/api")
 
 from routers import auth, vehicles, insights, admin, platescan, whatsapp, cameras, plates, system, testdrives
 
-# ---------- Portal cameras the local agent reads plates from ("Use for records") ----------
-# The backend keeps its own capture for the live view; the assigned agent opens the
-# same source separately for detection only. A camera is handed to its agent only
-# while it is online here, and taken back when it goes offline or the toggle is off.
+# ---------- Portal cameras read by a local camera agent ("Use for records") ----------
+# Showroom cameras sit on a private network the server cannot reach. A camera with
+# "Use for records" on therefore belongs to its agent: the server never opens its
+# URL. The agent opens it, reads plates, reports every few seconds whether the
+# camera works (camera_status), and streams the live view only while someone is
+# watching it (the server sends the watched list as "live_view").
 _agent_sockets: Dict[str, WebSocket] = {}
 _agent_assignments_sent: Dict[str, list] = {}
+_agent_live_sent: Dict[str, list] = {}
+_live_viewers: Dict[str, int] = {}  # camera_id → open Live Monitoring streams
 ASSIGNMENT_CHECK_SECONDS = float(os.environ.get("ASSIGNMENT_CHECK_SECONDS", "5"))
 
 
@@ -69,9 +73,6 @@ async def _assignments_for(agent_id: str) -> list:
     async for d in db.camera_config.find(query, {"_id": 0}).sort("camera_id", 1):
         if d.get("enabled") is False:
             continue
-        state = camera_manager.get(d["camera_id"])
-        if not state or state.status != "online" or _is_agent_fed_state(state):
-            continue
         item = {"camera_id": d["camera_id"], "name": d.get("name") or d["camera_id"], "source": d["source"]}
         if d.get("roi"):
             item["roi"] = d["roi"]
@@ -81,6 +82,39 @@ async def _assignments_for(agent_id: str) -> list:
 
 def _is_agent_fed_state(state) -> bool:
     return isinstance(state.source, str) and state.source.startswith("agent:")
+
+
+def _feeding_agent(state) -> str:
+    """The agent that feeds this live camera, or ""."""
+    return state.source.split(":", 1)[1] if state is not None and _is_agent_fed_state(state) else ""
+
+
+def _assigned_to(agent_id: str) -> set:
+    return {c["camera_id"] for c in _agent_assignments_sent.get(agent_id, [])}
+
+
+async def _push_live_view(agent_id: str, force: bool = False) -> None:
+    """Tell the agent which of its cameras someone is watching, so it streams only those."""
+    ws = _agent_sockets.get(agent_id)
+    if ws is None:
+        return
+    watched = sorted(c for c in _assigned_to(agent_id) if _live_viewers.get(c, 0) > 0)
+    before = _agent_live_sent.get(agent_id) or []
+    if not force and before == watched:
+        return
+    try:
+        await ws.send_json({"type": "live_view", "cameras": watched})
+        _agent_live_sent[agent_id] = watched
+        logger.info("[agent %s] live view → %s", agent_id, watched or "none")
+    except Exception as e:
+        logger.info("[agent %s] could not send live view: %s", agent_id, e)
+        return
+    for cid in set(before) - set(watched):
+        # Nobody watches any more: drop the last picture so the next viewer
+        # doesn't see a stale frame before the stream restarts.
+        state = camera_manager.get(cid)
+        if _feeding_agent(state) == agent_id:
+            state.last_frame_jpeg = None
 
 
 async def _push_assignments(agent_id: str, force: bool = False) -> None:
@@ -100,14 +134,23 @@ async def _push_assignments(agent_id: str, force: bool = False) -> None:
 
 
 async def _assignment_loop() -> None:
-    """Follow cameras going online/offline and config changes for every registered agent."""
+    """Follow config changes (URL, toggle, active) for every connected agent."""
     while True:
         await asyncio.sleep(ASSIGNMENT_CHECK_SECONDS)
         for agent_id in list(_agent_assignments_sent):
             try:
                 await _push_assignments(agent_id)
+                await _push_live_view(agent_id)
             except Exception as e:
                 logger.warning("[agent %s] assignment check failed: %s", agent_id, e)
+
+
+async def _agent_cameras_changed(agent_id: str) -> None:
+    await _push_assignments(agent_id)
+    await _push_live_view(agent_id)
+
+
+cameras.on_agent_cameras_changed = _agent_cameras_changed  # camera URL edited / camera removed
 
 
 @api.put("/camera-config/{camera_id}/records")
@@ -135,8 +178,22 @@ async def set_camera_records(camera_id: str, payload: CameraRecordsIn,
     await db.camera_config.update_one({"camera_id": cid}, {"$set": fields}, upsert=True)
     await security.audit(db, user, "camera.records", cid, use_for_records=payload.use_for_records,
                          agent_id=fields.get("record_agent_id", previous_agent))
+    # Hand the camera over: the agent opens it from now on (the server's own capture
+    # stops), or, switched off, the server goes back to opening the URL itself.
+    state = camera_manager.get(cid)
+    new_owner = agent_reading({**cfg, **fields})
+    if state is not None and _feeding_agent(state) != new_owner:
+        camera_manager.remove(cid)
+    # Other agents no longer report this camera (the Cameras page lists an agent's cameras).
+    await db.agents.update_many({"cameras": cid, "agent_id": {"$ne": new_owner}}, {"$pull": {"cameras": cid}})
+    if not new_owner and cfg.get("source") and camera_manager.get(cid) is None:
+        try:
+            camera_manager.connect(cid, cfg["source"], cfg.get("name", ""))
+        except Exception as e:
+            logger.warning("[CAMERA] could not reconnect %s directly: %s", cid, e)
     for a in {previous_agent, fields.get("record_agent_id", "")} - {""}:
         await _push_assignments(a)
+        await _push_live_view(a)
     return {"ok": True, "camera_id": cid, "use_for_records": payload.use_for_records,
             "record_agent_id": fields.get("record_agent_id", previous_agent)}
 
@@ -146,13 +203,18 @@ async def disconnect_camera(camera_id: str, user: dict = Depends(require_roles(*
     """Disconnect a camera and remove it from the registry.
 
     - Direct-URL cameras: capture thread is stopped, entry removed.
-    - Agent-fed cameras: entry removed; the local agent will re-register the
-      camera automatically on the next frame if it's still streaming — so
-      only *stale* agent-fed cameras stay disconnected.
+    - Cameras read by an agent: their URL is forgotten, so the agent is told to
+      stop reading them. Role and name are kept; adding the URL again reconnects.
     """
-    if not camera_manager.remove(camera_id):
+    cid = camera_id.strip().upper()
+    if camera_manager.get(cid) is None:
         raise HTTPException(status_code=404, detail="Camera not found")
+    owner = agent_reading(await db.camera_config.find_one({"camera_id": cid}, {"_id": 0}) or {})
     await _forget_camera_source(camera_id)
+    if owner:  # first, so the agent's next report doesn't bring the camera back
+        await _push_assignments(owner)
+        await _push_live_view(owner)
+    camera_manager.remove(cid)
     logger.info("[CAMERA] disconnected + removed camera_id=%s by user=%s", camera_id.strip().upper(), user.get("email"))
     return {"ok": True, "camera_id": camera_id.strip().upper()}
 
@@ -269,7 +331,7 @@ async def agent_delete(agent_id: str, user: dict = Depends(require_roles(*ROLE_A
     if not doc:
         raise HTTPException(status_code=404, detail="Agent not found")
     for cam_id in doc.get("cameras", []):
-        camera_manager.mark_agent_offline(cam_id, "agent removed")
+        camera_manager.mark_agent_offline(cam_id, "agent removed", agent_id=agent_id)
     await security.audit(db, user, "agent.delete", agent_id)
     return {"ok": True}
 
@@ -279,7 +341,7 @@ async def agent_disconnect_http(agent_id: str, user: dict = Depends(require_role
     await db.agents.update_one({"agent_id": agent_id}, {"$set": {"status": "offline"}})
     doc = await db.agents.find_one({"agent_id": agent_id}) or {}
     for cam_id in doc.get("cameras", []):
-        camera_manager.mark_agent_offline(cam_id, "agent disconnect requested")
+        camera_manager.mark_agent_offline(cam_id, "agent disconnect requested", agent_id=agent_id)
     return {"ok": True}
 
 
@@ -355,6 +417,11 @@ async def ws_agent(websocket: WebSocket, agent_id: Optional[str] = Query(default
     import base64 as _b64
     import struct as _struct
 
+    async def _note_camera(cam_id: str) -> None:
+        if cam_id not in cameras_registered:
+            cameras_registered.add(cam_id)
+            await db.agents.update_one({"agent_id": active_agent_id}, {"$set": {"cameras": sorted(cameras_registered)}})
+
     async def _handle_frame(cam_id: str, jpeg: bytes, name: str) -> None:
         if not cam_id or not jpeg:
             return
@@ -362,12 +429,12 @@ async def ws_agent(websocket: WebSocket, agent_id: Optional[str] = Query(default
             logger.warning("[agent %s] dropped oversized frame (%d bytes) camera=%s", active_agent_id, len(jpeg), cam_id)
             return
         cam_id_norm = cam_id.strip().upper()
-        if cam_id_norm not in cameras_registered:
-            camera_manager.register_agent_camera(cam_id_norm, label=name or cam_id_norm, agent_id=active_agent_id or "")
-            cameras_registered.add(cam_id_norm)
-            logger.info("[CAMERA] agent camera registered camera_id=%s agent_id=%s", cam_id_norm, active_agent_id or "?")
+        if cam_id_norm not in _assigned_to(active_agent_id):
+            return  # not (or no longer) this agent's camera — e.g. the toggle was just switched off
+        if camera_manager.agent_camera_report(cam_id_norm, active_agent_id, label=name or cam_id_norm):
+            logger.info("[CAMERA] agent camera registered camera_id=%s agent_id=%s", cam_id_norm, active_agent_id)
+        await _note_camera(cam_id_norm)
         camera_manager.push_frame(cam_id_norm, jpeg)
-        camera_manager.push_frame(cam_id, jpeg)
 
     try:
         while True:
@@ -417,24 +484,18 @@ async def ws_agent(websocket: WebSocket, agent_id: Optional[str] = Query(default
                 }})
                 await websocket.send_json({"type": "registered", "agent_id": active_agent_id})
                 await _push_assignments(active_agent_id, force=True)
+                await _push_live_view(active_agent_id, force=True)
 
             elif mtype == "camera_status":
-                cam_id_raw = msg.get("camera_id")
-                if not cam_id_raw:
+                # Sent every few seconds for each camera the agent reads.
+                cam_id = str(msg.get("camera_id") or "").strip().upper()
+                if not cam_id or cam_id not in _assigned_to(active_agent_id):
                     continue
-                cam_id = str(cam_id_raw).strip().upper()
-                name = msg.get("name", cam_id)
-                status = msg.get("status", "online")
-                if status == "online":
-                    camera_manager.register_agent_camera(cam_id, label=name, agent_id=active_agent_id or "")
-                    logger.info("[CAMERA] agent camera registered camera_id=%s agent_id=%s", cam_id, active_agent_id or "?")
-                else:
-                    camera_manager.mark_agent_offline(cam_id, msg.get("error", "agent reported offline"))
-                cameras_registered.add(cam_id)
-                if active_agent_id:
-                    await db.agents.update_one({"agent_id": active_agent_id}, {"$set": {
-                        "cameras": list(cameras_registered), "last_heartbeat": now_utc().isoformat(),
-                    }})
+                online = msg.get("status", "online") == "online"
+                if camera_manager.agent_camera_report(cam_id, active_agent_id, label=str(msg.get("name") or cam_id),
+                                                      online=online, error=str(msg.get("error") or "")[:200]):
+                    logger.info("[CAMERA] agent camera registered camera_id=%s agent_id=%s", cam_id, active_agent_id)
+                await _note_camera(cam_id)
 
             elif mtype == "heartbeat":
                 update = {"last_heartbeat": now_utc().isoformat(), "status": "online"}
@@ -531,10 +592,11 @@ async def ws_agent(websocket: WebSocket, agent_id: Optional[str] = Query(default
         if _agent_sockets.get(active_agent_id) is websocket:
             _agent_sockets.pop(active_agent_id, None)
             _agent_assignments_sent.pop(active_agent_id, None)
+            _agent_live_sent.pop(active_agent_id, None)
         if active_agent_id:
             await db.agents.update_one({"agent_id": active_agent_id}, {"$set": {"status": "offline"}})
         for cam_id in cameras_registered:
-            camera_manager.mark_agent_offline(cam_id, "agent disconnected")
+            camera_manager.mark_agent_offline(cam_id, "agent disconnected", agent_id=active_agent_id)
         logger.info("[agent %s] disconnected", active_agent_id or "?")
 
 
@@ -638,6 +700,14 @@ async def ws_camera(websocket: WebSocket, camera_id: str, token: Optional[str] =
                         connected["v"] = False
                         break
 
+    # Agent cameras stream their picture only while someone watches: count this viewer
+    # and tell the agent (and tell it again when the last viewer leaves).
+    cid = camera_id.strip().upper()
+    _live_viewers[cid] = _live_viewers.get(cid, 0) + 1
+    owner = _feeding_agent(state)
+    if owner:
+        await _push_live_view(owner)
+
     hb_task = asyncio.create_task(heartbeat())
     try:
         await camera_manager.stream(camera_id, send_bytes, is_connected, fps=15)
@@ -646,6 +716,13 @@ async def ws_camera(websocket: WebSocket, camera_id: str, token: Optional[str] =
     finally:
         connected["v"] = False
         hb_task.cancel()
+        left = _live_viewers.get(cid, 1) - 1
+        if left > 0:
+            _live_viewers[cid] = left
+        else:
+            _live_viewers.pop(cid, None)
+        if owner:
+            await _push_live_view(owner)
         logger.info("[ws camera %s] client disconnected", camera_id)
 
 

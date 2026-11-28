@@ -16,7 +16,7 @@ export const CAMERA_ROLES = [
 const PRESETS = [
   { key: "http", label: "Android IP Webcam", placeholder: "http://PHONE_IP:8080/video", hint: "Install the “IP Webcam” app on an Android phone and copy its IPv4 URL." },
   { key: "rtsp", label: "RTSP camera / NVR", placeholder: "rtsp://username:password@IP:554/Streaming/Channels/101", hint: "Standard RTSP — works with most IP cameras and NVRs." },
-  { key: "usb", label: "USB camera", placeholder: "0", hint: "Index of a webcam attached to the machine running the backend (usually 0)." },
+  { key: "usb", label: "USB camera", placeholder: "0", hint: "Index of a webcam plugged into the camera agent's PC (usually 0)." },
 ];
 
 /**
@@ -76,7 +76,7 @@ export default function CameraFormDialog({ open, onOpenChange, onSaved, camera, 
               <div className="icon-tile"><CamIcon className="h-5 w-5" /></div>
               <div className="text-left">
                 <DialogTitle>{editing ? `Change source of ${camera.camera_id}` : "Add a camera"}</DialogTitle>
-                <DialogDescription>Stream a camera the server can reach directly.</DialogDescription>
+                <DialogDescription>Use the address the camera has on the showroom network.</DialogDescription>
               </div>
             </div>
           </DialogHeader>
@@ -84,7 +84,7 @@ export default function CameraFormDialog({ open, onOpenChange, onSaved, camera, 
           {!editing && (
             <div className="flex items-start gap-2 rounded-lg bg-info/10 px-3 py-2.5 text-xs leading-relaxed text-info">
               <Info className="mt-px h-3.5 w-3.5 shrink-0" />
-              <span>Cameras streamed by the <span className="font-semibold">local camera agent</span> appear on this page automatically — you only need to set their role.</span>
+              <span>After adding it, switch on <span className="font-semibold">Use for records</span> and pick the camera agent on the showroom PC. The agent connects to the camera, reads plates and sends the live view.</span>
             </div>
           )}
 

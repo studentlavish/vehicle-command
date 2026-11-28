@@ -33,9 +33,11 @@ ENABLE_LOCAL_DETECTION=true
 ```
 
 Cameras are not set in `.env`. Add them on the portal's **Cameras** page
-(Add camera → camera URL), then switch on **Use for records** and pick this
-agent. The agent starts reading plates from a camera while the portal shows it
-online, and stops when it goes offline or the switch is turned off.
+(Add camera → the camera's address on the showroom network), then switch on
+**Use for records** and pick this agent. The server can't reach showroom
+cameras, so it never opens them itself: this agent connects to the camera,
+reports every few seconds whether it works, reads plates, and sends the live
+view while someone watches it. It stops when the switch is turned off.
 
 ## Start
 
@@ -104,10 +106,12 @@ Every plate in view is tracked separately, so two cars at once are both read.
 
 ## Live Monitoring flow
 
-Once running, the existing Live Monitoring page shows the agent camera as
-`CAM-01 · Phone Camera · Online` and streams the JPEG frames pushed by this
-agent through the existing `/api/ws/camera/CAM-01` channel. No UI or backend
-architecture change was required beyond adding this outbound path.
+When someone opens a camera on the Live Monitoring page, the server tells this
+agent (`live_view`), and the agent sends that camera's picture at up to
+`LIVE_VIEW_FPS` (default 5) frames a second, scaled to `LIVE_VIEW_WIDTH`
+(default 960 px). When nobody watches, no video is sent — only the camera
+status every 5 s and the plate detections — so the showroom's upload stays
+free. Plates are always read from the full capture (`FRAME_WIDTH`×`FRAME_HEIGHT`).
 
 ## Logs
 
@@ -120,7 +124,9 @@ secret) are never logged.
 |----------------------------------------|------------------------------------------------------------------|
 | `unauthorized` on connect              | `VASHU_AGENT_SECRET` mismatch — check both sides                 |
 | Camera not opening                     | Verify the camera URL (Cameras page) in a browser / VLC first    |
-| Agent reads no camera                  | Cameras page: camera online, **Use for records** on, this agent picked, `ENABLE_LOCAL_DETECTION=true` |
+| Agent reads no camera                  | Cameras page: **Use for records** on and this agent picked. `logs\agent.log` should show `[CAMERAS] start <id>` |
+| Camera shows offline on the portal     | This PC can't open the camera URL: open it in a browser / VLC **on this PC**, and check the PC is on the camera's network |
+| Live view but no plates read           | `ENABLE_LOCAL_DETECTION=true` in `.env`, and the OCR models installed (`install_ocr.bat`) |
 | Reconnect loop every 5-30 s            | Cloud backend or laptop internet down — agent will recover       |
 | High CPU                               | Lower `AGENT_FPS` / `FRAME_WIDTH` / `FRAME_HEIGHT` / `JPEG_QUALITY` |
 

@@ -40,6 +40,15 @@ def test_offline_camera_and_agent(client, db):
     assert evaluate(client, cameras=live) == []
 
 
+def test_agent_report_keeps_a_camera_online_without_pictures(client, db):
+    # Agent cameras send pictures only while someone watches Live Monitoring.
+    db.camera_config.insert_one({"camera_id": "GATE-IN", "role": "entry", "enabled": True})
+    live = {"GATE-IN": {"last_frame_at": iso(NOW - timedelta(hours=2)), "last_seen_at": iso(NOW - timedelta(seconds=5))}}
+    assert evaluate(client, cameras=live) == []
+    live["GATE-IN"]["last_seen_at"] = iso(NOW - timedelta(minutes=10))
+    assert rules(evaluate(client, cameras=live)) == ["camera_offline:GATE-IN"]
+
+
 def test_no_offline_alerts_right_after_a_restart(client, db):
     db.camera_config.insert_one({"camera_id": "GATE-IN", "role": "entry", "enabled": True})
     db.agents.insert_one({"agent_id": "pc-1", "last_heartbeat": None})

@@ -56,6 +56,9 @@ Add each camera on the portal's Cameras page (e.g. `GATE-IN` →
 `rtsp://user:pass@192.168.1.21:554/Streaming/Channels/101`, `GATE-OUT` → `…22…`)
 and switch on **Use for records** for the showroom PC's agent. Capture size and
 rate come from the agent's `.env` (`FRAME_WIDTH=1920`, `FRAME_HEIGHT=1080`, `AGENT_FPS=10`).
+The Live Monitoring view is sent smaller and only while someone watches
+(`LIVE_VIEW_WIDTH=960`, `LIVE_VIEW_FPS=5`): roughly 1–3 Mbit/s of upload per watched
+camera, depending on the scene. Lower `LIVE_VIEW_FPS` or `JPEG_QUALITY` if the line is slow.
 
 `roi` is the part of the picture searched for plates, as fractions of the width
 and height (x1, y1, x2, y2). Limit it to the lane, so parked cars and the road

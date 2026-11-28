@@ -40,8 +40,10 @@ class CloudConnection:
         # for server replies such as plate_ack / plate_nack.
         self.on_connect: Optional[Callable[[], None]] = None
         self.on_message: Optional[Callable[[Dict[str, Any]], None]] = None
-        # on_assignments(cameras) — the portal cameras this agent should read plates from.
+        # on_assignments(cameras) — the portal cameras this agent should read.
         self.on_assignments: Optional[Callable[[list], None]] = None
+        # on_live_view(camera_ids) — the cameras someone is watching right now.
+        self.on_live_view: Optional[Callable[[list], None]] = None
 
     @property
     def connected(self) -> bool:
@@ -95,10 +97,15 @@ class CloudConnection:
                     elif mtype == "camera_assignments":
                         if self.on_assignments:
                             self.on_assignments(msg.get("cameras") or [])
+                    elif mtype == "live_view":
+                        if self.on_live_view:
+                            self.on_live_view(msg.get("cameras") or [])
                     elif mtype in ("plate_ack", "plate_nack") and self.on_message:
                         self.on_message(msg)
             finally:
                 self._ws = None
+                if self.on_live_view:
+                    self.on_live_view([])  # the server sends the watched list again on reconnect
                 log.info("[AGENT] Disconnected")
 
     async def safe_send(self, payload: Dict[str, Any]) -> bool:

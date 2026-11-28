@@ -75,7 +75,8 @@ cd backend
 
 - Cameras are added in the dashboard, not in `.env`: **Cameras → Add camera** with
   `http://<phone-ip>:8080/video` (IP Webcam app), `rtsp://user:pass@192.168.1.10:554/...` or `0` (webcam),
-  then switch on **Use for records** for the agent. The agent uses a camera only while it shows online.
+  then switch on **Use for records** for the agent. From then on only the agent opens the camera: it
+  reports its status, reads plates and sends the live view while someone watches.
 - Self-test: `local_agent/start_agent.sh --test`
 - On-device number-plate detection (large download, ~2 GB with PyTorch):
   `local_agent/.venv/bin/pip install -r local_agent/requirements-detection.txt` then set `ENABLE_LOCAL_DETECTION=true`.

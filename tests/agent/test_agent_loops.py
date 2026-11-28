@@ -191,3 +191,115 @@ def test_bad_assignment_is_skipped(tmp_path):
     sup._start = lambda spec: sup._running.__setitem__(spec.id, (spec, asyncio.Event(), []))
     sup.apply([{"name": "no id"}, {"camera_id": "OK", "source": "0", "roi": "bad"}])
     assert sup.camera_ids == ["OK"] and sup._running["OK"][0].roi is None
+
+
+# ---------- Live view and camera status (the server can't reach the cameras) ----------
+class StreamConn(RecordingConn):
+    def __init__(self):
+        super().__init__()
+        self.frames = []
+
+    async def safe_send_binary(self, data):
+        import json
+        import struct
+        (hlen,) = struct.unpack(">I", data[:4])
+        self.frames.append((json.loads(data[4:4 + hlen]), data[4 + hlen:]))
+        return True
+
+
+def test_live_picture_is_sent_only_while_someone_watches():
+    frames, conn, stop, live = FrameBuffer(), StreamConn(), asyncio.Event(), set()
+    spec = CameraSpec(id="GATE-IN", name="Entrance", source="0", width=64, height=48, fps=20, jpeg_quality=50)
+
+    async def go():
+        task = asyncio.create_task(agent._stream_camera(spec, frames, conn, stop, live))
+        frames.put("GATE-IN", np.zeros((48, 64, 3), dtype=np.uint8), ts=10.0)
+        await asyncio.sleep(0.4)
+        assert conn.frames == []                        # nobody watching → nothing sent
+        live.add("GATE-IN")
+        await asyncio.sleep(0.4)
+        assert len(conn.frames) == 1                    # the latest frame, once
+        frames.put("GATE-IN", np.zeros((48, 64, 3), dtype=np.uint8), ts=11.0)
+        await asyncio.sleep(0.3)
+        live.clear()
+        frames.put("GATE-IN", np.zeros((48, 64, 3), dtype=np.uint8), ts=12.0)
+        await asyncio.sleep(0.4)
+        stop.set()
+        await task
+
+    asyncio.run(go())
+    assert [h["ts"] for h, _ in conn.frames] == [10.0, 11.0]
+    header, jpeg = conn.frames[0]
+    assert header["type"] == "frame" and header["camera_id"] == "GATE-IN" and jpeg[:2] == b"\xff\xd8"
+
+
+def test_camera_status_reports_working_and_broken_cameras(tmp_path):
+    sup = agent.CameraSupervisor(_cfg(), FrameBuffer(), None, None, {}, asyncio.Event())
+    for cid in ("GATE-IN", "GATE-OUT"):
+        spec = CameraSpec(id=cid, name=cid.title(), source="0", width=64, height=48, fps=8, jpeg_quality=55)
+        sup._running[cid] = (spec, asyncio.Event(), [])
+    sup.frames.put("GATE-IN", np.zeros((4, 4, 3), dtype=np.uint8), ts=100.0)
+    sup.frames.put("GATE-OUT", np.zeros((4, 4, 3), dtype=np.uint8), ts=50.0)  # stopped delivering
+    msgs = {m["camera_id"]: m for m in sup.status_messages(now=102.0)}
+    assert msgs["GATE-IN"]["status"] == "online" and msgs["GATE-IN"]["type"] == "camera_status"
+    assert msgs["GATE-OUT"]["status"] == "offline" and "network" in msgs["GATE-OUT"]["error"]
+
+    sup._camera_changed("GATE-IN", False)  # capture just failed: report it, even with a recent frame
+    assert sup.changed.is_set()
+    assert {m["camera_id"]: m["status"] for m in sup.status_messages(now=102.0)}["GATE-IN"] == "offline"
+
+    sup.set_live(["gate-in", ""])
+    assert sup.live == {"GATE-IN"}
+
+
+def test_status_is_sent_at_once_when_a_camera_comes_up():
+    conn, stop = RecordingConn(), asyncio.Event()
+    sup = agent.CameraSupervisor(_cfg(), FrameBuffer(), None, None, {}, stop)
+    spec = CameraSpec(id="GATE-IN", name="Gate", source="0", width=64, height=48, fps=8, jpeg_quality=55)
+    sup._running["GATE-IN"] = (spec, asyncio.Event(), [])
+
+    async def go():
+        task = asyncio.create_task(agent._camera_status_loop(conn, sup, stop))
+        await asyncio.sleep(0.05)
+        assert conn.sent[-1]["status"] == "offline"          # no picture yet
+        sup.frames.put("GATE-IN", np.zeros((4, 4, 3), dtype=np.uint8))
+        sup._camera_changed("GATE-IN", True)
+        await asyncio.sleep(0.05)                              # long before CAMERA_STATUS_SECONDS
+        assert conn.sent[-1]["status"] == "online"
+        stop.set()
+        sup.changed.set()
+        await task
+
+    asyncio.run(go())
+
+
+def test_cameras_stream_even_without_plate_reading(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "CameraCapture", FakeCapture)
+    FakeCapture.opened = []
+    conn, stop = StreamConn(), asyncio.Event()
+    sup = agent.CameraSupervisor(_cfg(), FrameBuffer(), None, None, {}, stop, conn=conn)
+
+    async def go():
+        run = asyncio.create_task(sup.run_until_stopped())
+        sup.apply([{"camera_id": "CAM-A", "source": "http://a"}])
+        sup.set_live(["CAM-A"])
+        await asyncio.sleep(0.5)
+        stop.set()
+        await run
+
+    asyncio.run(go())
+    assert conn.frames and conn.frames[0][0]["camera_id"] == "CAM-A"
+
+
+def test_live_view_is_scaled_down_but_capture_is_not():
+    import cv2
+    big = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    jpeg = agent._encode_jpeg(big, 50, max_width=960)
+    assert cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR).shape == (540, 960, 3)
+    small = np.zeros((48, 64, 3), dtype=np.uint8)
+    assert cv2.imdecode(np.frombuffer(agent._encode_jpeg(small, 50, max_width=960), np.uint8),
+                        cv2.IMREAD_COLOR).shape == (48, 64, 3)
+    from config import AgentConfig
+    spec = AgentConfig(ws_url="ws://x", agent_id="pc", agent_secret="s", frame_width=1920, frame_height=1080,
+                       live_width=800, live_fps=3).camera_spec({"camera_id": "c", "source": "0"})
+    assert (spec.width, spec.live_width, spec.live_fps) == (1920, 800, 3)

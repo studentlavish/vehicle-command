@@ -1,7 +1,8 @@
 """Alerts — tell a person when the gate needs attention, so nobody has to watch it.
 
 Rules (thresholds via env):
-    camera_offline   an active camera sent no frame for CAMERA_OFFLINE_SECONDS (120)
+    camera_offline   an active camera showed no sign of life (a frame, or its agent
+                     reporting that it reads it) for CAMERA_OFFLINE_SECONDS (120)
     agent_offline    a registered agent sent no heartbeat for AGENT_OFFLINE_SECONDS (120)
     outbox_backlog   an agent holds more than ALERT_OUTBOX_DEPTH (20) undelivered detections,
                      or one older than ALERT_OUTBOX_AGE_SECONDS (600)
@@ -88,7 +89,10 @@ async def evaluate(db, now: datetime, *, cameras: Dict[str, Dict[str, Any]], dis
         expected.update(c.strip().upper() for c in a.get("cameras", []) if c)
     for cid in sorted(expected - disabled):
         state = cameras.get(cid) or {}
-        last = _parse(state.get("last_frame_at"))
+        # Agent cameras send pictures only while someone watches; the agent's
+        # "camera works" report (last_seen_at) counts as a sign of life too.
+        seen = [t for t in (_parse(state.get("last_frame_at")), _parse(state.get("last_seen_at"))) if t]
+        last = max(seen) if seen else None
         age = (now - last).total_seconds() if last else None
         if warm and (age is None or age > CAMERA_OFFLINE_SECONDS):
             out.append(Finding(f"camera_offline:{cid}", "camera_offline", "critical",

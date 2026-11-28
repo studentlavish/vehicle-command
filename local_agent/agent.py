@@ -1,10 +1,13 @@
 """Vashu Local Camera Agent — Windows edition.
 
 Runs on the showroom PC. Keeps one outbound WSS connection to the Vashu
-backend. The cameras it reads plates from are the portal cameras with
-"Use for records" switched on for this agent (sent by the server while they
-are online). With ENABLE_LOCAL_DETECTION=true it reads number plates locally
-and delivers each detection through a durable outbox (see outbox.py).
+backend. Its cameras are the portal cameras with "Use for records" switched on
+for this agent; the server can't reach them (they are on the showroom network),
+so this agent is the only thing that opens them. For each camera it
+  * reports every few seconds whether the camera works (camera_status),
+  * streams the live picture while someone watches it (the server's live_view),
+  * with ENABLE_LOCAL_DETECTION=true reads number plates locally and delivers
+    each detection through a durable outbox (see outbox.py).
 """
 from __future__ import annotations
 
@@ -22,12 +25,17 @@ from typing import Dict, List, Optional, Tuple
 
 from config import AgentConfig, CameraSpec
 from camera import CameraCapture
-from connection import CloudConnection
+from connection import CloudConnection, pack_binary_frame
 from edge import Delivery, FrameBuffer, MotionGate, crop_roi
 from outbox import Outbox
 
-AGENT_VERSION = "1.3.0"
+AGENT_VERSION = "1.4.0"
 log = logging.getLogger("vashu_agent")
+
+# How often each camera's status goes to the server, and how old the last frame
+# may be for the camera to still count as working.
+CAMERA_STATUS_SECONDS = float(os.environ.get("CAMERA_STATUS_SECONDS", "5"))
+CAMERA_STALE_SECONDS = float(os.environ.get("CAMERA_STALE_SECONDS", "10"))
 
 
 def setup_logging() -> None:
@@ -53,10 +61,10 @@ def setup_logging() -> None:
             log.warning("SENTRY_DSN is set but sentry-sdk is not installed")
 
 
-async def _capture_camera(spec: CameraSpec, stop_evt: asyncio.Event, frames: FrameBuffer) -> None:
-    """Capture → shared FrameBuffer for detection. The portal keeps its own live view of
-    this camera, so nothing is streamed back (and no camera_status is sent — that would
-    make the backend hand the camera over to the agent)."""
+async def _capture_camera(spec: CameraSpec, stop_evt: asyncio.Event, frames: FrameBuffer,
+                          on_change=None) -> None:
+    """Capture → shared FrameBuffer, read by plate detection and by the live stream.
+    on_change(camera_id, online) is called whenever the camera starts or stops working."""
     cam = CameraCapture(spec.source, width=spec.width, height=spec.height, target_fps=spec.fps)
     interval = 1.0 / max(1, spec.fps)
     last_status: Optional[str] = None
@@ -74,10 +82,14 @@ async def _capture_camera(spec: CameraSpec, stop_evt: asyncio.Event, frames: Fra
                 if last_status != "online":
                     log.info("[CAMERA] %s online", spec.id)
                     last_status = "online"
+                    if on_change:
+                        on_change(spec.id, True)
             else:
                 if last_status != "offline":
                     log.warning("[CAMERA] %s offline (capture failed) — retrying", spec.id)
                     last_status = "offline"
+                    if on_change:
+                        on_change(spec.id, False)
                 await asyncio.sleep(1.0)
 
             delay = interval - (time.time() - t0)
@@ -87,19 +99,69 @@ async def _capture_camera(spec: CameraSpec, stop_evt: asyncio.Event, frames: Fra
         await asyncio.to_thread(cam.release)
 
 
+def _encode_jpeg(frame, quality: int, max_width: int = 0) -> Optional[bytes]:
+    import cv2
+    h, w = frame.shape[:2]
+    if max_width and w > max_width:
+        frame = cv2.resize(frame, (max_width, max(1, round(h * max_width / w))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return bytes(buf) if ok else None
+
+
+async def _stream_camera(spec: CameraSpec, frames: FrameBuffer, conn: CloudConnection,
+                         stop_evt: asyncio.Event, live: set) -> None:
+    """Send this camera's picture to the server while someone watches it
+    (at most spec.live_fps, scaled down to spec.live_width).
+
+    `live` holds the camera ids the server asked for (live_view). Nobody watching
+    → nothing is sent, which keeps the showroom's upload free for detections.
+    """
+    interval = 1.0 / max(1, min(spec.fps, spec.live_fps))
+    last_seq, sent = 0, 0
+    while not stop_evt.is_set():
+        if spec.id not in live or not conn.connected:
+            await asyncio.sleep(0.25)
+            continue
+        t0 = time.time()
+        latest = frames.get(spec.id)
+        if latest and latest[0] != last_seq:
+            last_seq, frame, ts = latest
+            try:
+                jpeg = await asyncio.to_thread(_encode_jpeg, frame, spec.jpeg_quality, spec.live_width)
+            except Exception as e:
+                log.warning("[STREAM] %s encode error: %s", spec.id, e)
+                jpeg = None
+            if jpeg:
+                sent += 1
+                header = {"type": "frame", "camera_id": spec.id, "name": spec.name, "seq": sent, "ts": ts}
+                await conn.safe_send_binary(pack_binary_frame(header, jpeg))
+                if sent == 1 or sent % 500 == 0:
+                    log.info("[STREAM] %s live view: %d frames sent (%d KB each)", spec.id, sent, len(jpeg) // 1024)
+        delay = interval - (time.time() - t0)
+        await asyncio.sleep(delay if delay > 0 else 0.005)
+
+
 class CameraSupervisor:
-    """Runs capture + detection for the cameras the portal assigns to this agent.
+    """Runs capture, live stream and (if enabled) detection for the cameras the
+    portal assigns to this agent.
 
     The server sends the full list on every (re)connect and whenever it changes
-    (toggle switched, camera went online/offline). Cameras keep running while the
+    (toggle switched, URL edited, camera removed). Cameras keep running while the
     agent is disconnected; detections wait in the outbox.
     """
 
-    def __init__(self, cfg: AgentConfig, frames: FrameBuffer, detector, delivery: Delivery,
-                 health: dict, stop_evt: asyncio.Event) -> None:
+    def __init__(self, cfg: AgentConfig, frames: FrameBuffer, detector, delivery: Optional[Delivery],
+                 health: dict, stop_evt: asyncio.Event, conn: Optional[CloudConnection] = None) -> None:
         self.cfg, self.frames, self.detector, self.delivery = cfg, frames, detector, delivery
-        self.health, self.stop_evt = health, stop_evt
+        self.health, self.stop_evt, self.conn = health, stop_evt, conn
+        self.live: set = set()  # camera ids someone is watching (server's live_view)
+        self.camera_up: Dict[str, bool] = {}  # last capture result per camera
+        self.changed = asyncio.Event()  # a camera started/stopped working → report now
         self._running: Dict[str, Tuple[CameraSpec, asyncio.Event, List[asyncio.Task]]] = {}
+
+    def _camera_changed(self, camera_id: str, online: bool) -> None:
+        self.camera_up[camera_id] = online
+        self.changed.set()
 
     @property
     def camera_ids(self) -> List[str]:
@@ -127,21 +189,45 @@ class CameraSupervisor:
         log.info("[CAMERAS] using %d camera(s) from the portal: %s", len(self._running),
                  ", ".join(self.camera_ids) or "none")
 
+    def set_live(self, camera_ids: list) -> None:
+        wanted = {str(c).strip().upper() for c in camera_ids or [] if c}
+        if wanted != self.live:
+            log.info("[STREAM] live view requested for: %s", ", ".join(sorted(wanted)) or "none")
+        self.live.clear()
+        self.live.update(wanted)
+
+    def status_messages(self, now: Optional[float] = None) -> List[dict]:
+        """One camera_status per running camera: online if it delivered a frame recently."""
+        now = time.time() if now is None else now
+        out = []
+        for cid, (spec, _, _) in sorted(self._running.items()):
+            latest = self.frames.get(cid)
+            if self.camera_up.get(cid, True) and latest and now - latest[2] <= CAMERA_STALE_SECONDS:
+                out.append({"type": "camera_status", "camera_id": cid, "name": spec.name, "status": "online"})
+            else:
+                out.append({"type": "camera_status", "camera_id": cid, "name": spec.name, "status": "offline",
+                            "error": "The camera agent can't get a picture from this camera — check its URL "
+                                     "and that the agent PC is on the camera's network"})
+        return out
+
     def _start(self, spec: CameraSpec) -> None:
         cam_stop = asyncio.Event()
         log.info("[CAMERAS] start %s (%s) source=%s @ %dx%d/%dfps roi=%s", spec.id, spec.name, _redact(spec.source),
                  spec.width, spec.height, spec.fps, spec.roi or "full frame")
-        tasks = [
-            asyncio.create_task(_capture_camera(spec, cam_stop, self.frames)),
-            asyncio.create_task(_detect_camera(spec, self.frames, self.detector, self.delivery, cam_stop,
-                                               self.cfg.detection_fps, self.health)),
-        ]
+        self.camera_up.pop(spec.id, None)
+        tasks = [asyncio.create_task(_capture_camera(spec, cam_stop, self.frames, on_change=self._camera_changed))]
+        if self.conn is not None:
+            tasks.append(asyncio.create_task(_stream_camera(spec, self.frames, self.conn, cam_stop, self.live)))
+        if self.detector is not None and self.delivery is not None:
+            tasks.append(asyncio.create_task(_detect_camera(spec, self.frames, self.detector, self.delivery, cam_stop,
+                                                            self.cfg.detection_fps, self.health)))
         self._running[spec.id] = (spec, cam_stop, tasks)
 
     def _stop(self, camera_id: str) -> None:
         _, cam_stop, _tasks = self._running.pop(camera_id)
         cam_stop.set()  # loops finish their current step and release the camera
         self.frames.drop(camera_id)
+        self.camera_up.pop(camera_id, None)
         self.health.get("cameras", {}).pop(camera_id, None)
         log.info("[CAMERAS] stop %s", camera_id)
 
@@ -210,6 +296,20 @@ async def _deliver_loop(conn: CloudConnection, delivery: Delivery, stop_evt: asy
         await asyncio.sleep(1.0)
 
 
+async def _camera_status_loop(conn: CloudConnection, supervisor: CameraSupervisor, stop_evt: asyncio.Event) -> None:
+    """Tell the server which cameras work — every few seconds, and at once when one
+    starts or stops working. The server can't check them itself."""
+    while not stop_evt.is_set():
+        if conn.connected:
+            for msg in supervisor.status_messages():
+                await conn.safe_send(msg)
+        try:
+            await asyncio.wait_for(supervisor.changed.wait(), timeout=CAMERA_STATUS_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+        supervisor.changed.clear()
+
+
 async def _heartbeat_loop(conn: CloudConnection, stop_evt: asyncio.Event, health: dict,
                           delivery: Optional[Delivery], detector) -> None:
     while not stop_evt.is_set():
@@ -238,29 +338,26 @@ async def run(cfg: AgentConfig, test_mode: bool = False) -> int:
 
     detector = None
     delivery: Optional[Delivery] = None
-    supervisor: Optional[CameraSupervisor] = None
     if cfg.enable_local_detection:
         try:
             from plate_detector import get_detector
             detector = get_detector()
         except Exception as e:
-            log.warning("[DETECTOR] disabled — import failed: %s", e)
-        if detector is not None:
-            delivery = Delivery(Outbox(cfg.outbox_path))
-            conn.on_message = delivery.handle
-            conn.on_connect = delivery.on_reconnect
-            supervisor = CameraSupervisor(cfg, frames, detector, delivery, health, stop_evt)
-            conn.on_assignments = supervisor.apply
-            log.info("[DETECTOR] local detection ENABLED at up to %.1f fps per camera; outbox=%s (%d pending)",
-                     cfg.detection_fps, cfg.outbox_path, delivery.outbox.depth())
-            log.info("[CAMERAS] waiting for camera assignments from the portal "
-                     "(Cameras page → \"Use for records\")")
-    if supervisor is None:
-        def _ignore(cams: list) -> None:
-            if cams:
-                log.warning("[CAMERAS] portal assigned %d camera(s) but local detection is off — "
-                            "set ENABLE_LOCAL_DETECTION=true", len(cams))
-        conn.on_assignments = _ignore
+            log.warning("[DETECTOR] disabled — import failed: %s (run install_ocr.bat / install_ocr.sh)", e)
+    if detector is not None:
+        delivery = Delivery(Outbox(cfg.outbox_path))
+        conn.on_message = delivery.handle
+        conn.on_connect = delivery.on_reconnect
+        log.info("[DETECTOR] local detection ENABLED at up to %.1f fps per camera; outbox=%s (%d pending)",
+                 cfg.detection_fps, cfg.outbox_path, delivery.outbox.depth())
+    else:
+        log.warning("[DETECTOR] plate reading is OFF — cameras show their live view but no plates are read "
+                    "(set ENABLE_LOCAL_DETECTION=true after installing the OCR models)")
+    # Cameras always run: the live view and the camera status work even without plate reading.
+    supervisor = CameraSupervisor(cfg, frames, detector, delivery, health, stop_evt, conn=conn)
+    conn.on_assignments = supervisor.apply
+    conn.on_live_view = supervisor.set_live
+    log.info("[CAMERAS] waiting for camera assignments from the portal (Cameras page → \"Use for records\")")
 
     async def connection_loop():
         while not stop_evt.is_set():
@@ -280,9 +377,10 @@ async def run(cfg: AgentConfig, test_mode: bool = False) -> int:
             log.info("[AGENT] reconnecting in %ds", wait)
             await asyncio.sleep(wait)
 
-    tasks = [connection_loop(), _heartbeat_loop(conn, stop_evt, health, delivery, detector)]
-    if supervisor is not None and delivery is not None:
-        tasks += [supervisor.run_until_stopped(), _deliver_loop(conn, delivery, stop_evt)]
+    tasks = [connection_loop(), _heartbeat_loop(conn, stop_evt, health, delivery, detector),
+             supervisor.run_until_stopped(), _camera_status_loop(conn, supervisor, stop_evt)]
+    if delivery is not None:
+        tasks.append(_deliver_loop(conn, delivery, stop_evt))
 
     try:
         await asyncio.gather(*tasks)

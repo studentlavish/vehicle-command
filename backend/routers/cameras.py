@@ -1,6 +1,6 @@
 """Direct cameras (USB / IP Webcam / RTSP) and their entry/exit roles."""
 import re
-from typing import Optional, Literal, Dict, Any
+from typing import Any, Awaitable, Callable, Dict, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
@@ -44,6 +44,31 @@ def _source_type(source: str) -> str:
     return "unknown" if s else "none"
 
 
+# Set by server.py: async fn(agent_id) that sends an agent its camera list now
+# (instead of on the next periodic check).
+on_agent_cameras_changed: Optional[Callable[[str], Awaitable[None]]] = None
+
+
+async def _tell_agent(agent_id: str) -> None:
+    if agent_id and on_agent_cameras_changed is not None:
+        try:
+            await on_agent_cameras_changed(agent_id)
+        except Exception as e:
+            logger.warning("[CAMERA] could not update agent %s: %s", agent_id, e)
+
+
+def agent_reading(cfg: dict) -> str:
+    """The camera agent that opens this camera ("Use for records" on), or "".
+
+    Such a camera usually sits on the showroom's private network, which the
+    server cannot reach, so the server never opens its URL: the agent reads it,
+    reports its status and streams the live view (see server.py).
+    """
+    if cfg.get("use_for_records") and cfg.get("source"):
+        return cfg.get("record_agent_id") or ""
+    return ""
+
+
 async def _camera_configs() -> Dict[str, dict]:
     return {d["camera_id"]: d async for d in db.camera_config.find({}, {"_id": 0})}
 
@@ -84,12 +109,11 @@ async def cameras_overview(user: dict = Depends(require_roles(*ROLE_ADMIN_MANAGE
         cfg = configs.get(cid) or {}
         st = live.get(cid) or {}
         live_source = st.get("source", "") if st.get("status") != "stopped" else ""
-        if live_source.startswith("agent:"):
-            source, agent_id = "", live_source.split(":", 1)[1]
-        else:
-            source, agent_id = live_source or cfg.get("source", ""), ""
-        agent_id = agent_id or agent_of.get(cid, "")
-        stype = "agent" if agent_id and not source else _source_type(source)
+        live_agent = live_source.split(":", 1)[1] if live_source.startswith("agent:") else ""
+        # A camera added with a URL keeps showing that URL, even while an agent reads it.
+        source = cfg.get("source") or ("" if live_agent else live_source)
+        agent_id = live_agent or agent_reading(cfg) or agent_of.get(cid, "")
+        stype = _source_type(source) if source else ("agent" if agent_id else "none")
         rows.append({
             "camera_id": cid,
             "name": cfg.get("name") or (st.get("label") if st.get("label") != cid else "") or "",
@@ -104,7 +128,7 @@ async def cameras_overview(user: dict = Depends(require_roles(*ROLE_ADMIN_MANAGE
             "agent_id": agent_id,
             "status": st.get("status") if st and st.get("status") != "stopped" else "offline",
             "error": st.get("error"),
-            "last_frame_at": st.get("last_frame_at"),
+            "last_frame_at": st.get("last_frame_at") or st.get("last_seen_at"),
             "frames_captured": st.get("frames_captured", 0),
             "live": bool(st) and st.get("status") != "stopped",
         })
@@ -153,9 +177,11 @@ async def put_camera_config(camera_id: str, payload: CameraConfigIn, user: dict 
 @router.delete("/camera-config/{camera_id}")
 async def delete_camera_config(camera_id: str, user: dict = Depends(require_roles(*ROLE_ADMIN_ONLY))):
     """Forget a camera: delete its config and stop any direct-URL stream.
-    Agent-fed cameras reappear (without a role) if the agent keeps streaming them."""
+    A camera agent that was reading it is told to stop."""
     cid = camera_id.strip().upper()
+    owner = agent_reading(await db.camera_config.find_one({"camera_id": cid}, {"_id": 0}) or {})
     r = await db.camera_config.delete_one({"camera_id": cid})
+    await _tell_agent(owner)  # first, so the agent's next report doesn't bring the camera back
     removed = camera_manager.remove(cid)
     # Agent-reported cameras (e.g. an offline agent camera with no role yet) are
     # listed from db.agents.cameras, so forget them there too.
@@ -185,7 +211,15 @@ async def connect_camera(payload: CameraConnectIn, user: dict = Depends(require_
     try:
         cfg = await db.camera_config.find_one({"camera_id": cid}, {"_id": 0}) or {}
         label = (payload.label or "").strip() or cfg.get("name", "")
-        info = camera_manager.connect(cid, payload.source, label)
+        owner = agent_reading({**cfg, "source": payload.source.strip()})
+        if owner:
+            # Its agent opens this camera: only save the new URL. The server sends it
+            # to the agent within a few seconds (server._assignment_loop).
+            state = camera_manager.get(cid)
+            info = {**(state.public() if state else {"camera_id": cid, "label": label, "status": "connecting"}),
+                    "source": payload.source.strip()}
+        else:
+            info = camera_manager.connect(cid, payload.source, label)
         # Persist the source so the camera reconnects after a backend restart.
         fields: Dict[str, Any] = {"camera_id": cid, "source": payload.source.strip(), "updated_at": now_utc().isoformat()}
         if (payload.label or "").strip():
@@ -196,6 +230,7 @@ async def connect_camera(payload: CameraConnectIn, user: dict = Depends(require_
             fields["role"] = payload.role
         await db.camera_config.update_one({"camera_id": cid}, {"$set": fields}, upsert=True)
         await security.audit(db, user, "camera.connect", cid, source=_mask_source(payload.source))
+        await _tell_agent(owner)
         return {**info, "source": _mask_source(info.get("source"))}
     except CameraSourceConflict as ce:
         raise HTTPException(status_code=409, detail=str(ce))
@@ -223,9 +258,12 @@ async def _forget_camera_source(camera_id: str) -> None:
 
 
 async def restore_direct_cameras() -> int:
-    """Reconnect direct-URL cameras (RTSP / IP Webcam / USB) saved from the Cameras page."""
+    """Reconnect direct-URL cameras (RTSP / IP Webcam / USB) saved from the Cameras page.
+    Cameras read by a camera agent are skipped: the agent opens those."""
     n = 0
     async for d in db.camera_config.find({"source": {"$nin": [None, ""]}}, {"_id": 0}):
+        if agent_reading(d):
+            continue
         try:
             camera_manager.connect(d["camera_id"], d["source"], d.get("name", ""))
             n += 1

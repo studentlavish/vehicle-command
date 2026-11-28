@@ -76,6 +76,9 @@ class CameraState:
     connected_at: Optional[str] = None
     frames_captured: int = 0
     error: Optional[str] = None
+    # Agent-fed cameras: last time the agent reported that it reads this camera.
+    # Live frames arrive only while someone watches, so this is what proves it works.
+    last_seen_at: Optional[str] = None
     subscribers: int = 0
     # Automatic plate detection now runs at the edge inside `local_agent/plate_detector.py`.
     # The backend receives detections via /api/agent/ws → _persist_entry.
@@ -92,6 +95,7 @@ class CameraState:
             "status": self.status,
             "connected_at": self.connected_at,
             "last_frame_at": self.last_frame_at,
+            "last_seen_at": self.last_seen_at,
             "frames_captured": self.frames_captured,
             "error": self.error,
             "subscribers": self.subscribers,
@@ -146,6 +150,33 @@ class CameraManager:
         logger.info("[camera %s] registered as agent-fed (agent=%s)", cid, agent_id or "?")
         return state.public()
 
+    def agent_camera_report(self, camera_id: str, agent_id: str, label: str = "",
+                            online: bool = True, error: str = "") -> bool:
+        """An agent reports whether it can read this camera (sent every few seconds).
+
+        Registers the camera as fed by this agent the first time (or when another
+        source had it). Returns True when the camera was newly registered.
+        """
+        cid = _normalize_id(camera_id)
+        src = f"agent:{agent_id or 'unknown'}"
+        with self._lock:
+            state = self._cams.get(cid)
+            new = state is None or state.source != src or state.status == "stopped"
+        if new:
+            self.register_agent_camera(cid, label=label, agent_id=agent_id)
+        with self._lock:
+            state = self._cams.get(cid)
+            if state is None:
+                return new
+            if online:
+                state.status = "online"
+                state.error = None
+                state.last_seen_at = _now_iso()
+            else:
+                state.status = "offline"
+                state.error = error or "The camera agent cannot read this camera"
+        return new
+
     def push_frame(self, camera_id: str, jpeg: bytes) -> bool:
         cid = _normalize_id(camera_id)
         with self._lock:
@@ -153,17 +184,20 @@ class CameraManager:
         if state is None:
             return False
         state.last_frame_jpeg = jpeg
-        state.last_frame_at = datetime.now(timezone.utc).isoformat()
+        state.last_frame_at = state.last_seen_at = datetime.now(timezone.utc).isoformat()
         state.frames_captured += 1
         if state.status != "online":
             state.status = "online"
+            state.error = None
         return True
 
-    def mark_agent_offline(self, camera_id: str, reason: str = "") -> None:
+    def mark_agent_offline(self, camera_id: str, reason: str = "", agent_id: str = "") -> None:
+        """Mark a camera fed by an agent (by `agent_id`, if given) offline. Cameras the
+        server opens itself are left alone — e.g. after "Use for records" was switched off."""
         cid = _normalize_id(camera_id)
         with self._lock:
             state = self._cams.get(cid)
-        if state is None:
+        if state is None or not _is_agent_fed(state) or (agent_id and state.source != f"agent:{agent_id}"):
             return
         state.status = "offline"
         state.error = reason or "agent disconnected"

@@ -136,7 +136,7 @@ export default function CamerasPage() {
           <EmptyState
             icon={VideoOff}
             title="No cameras yet"
-            description="Add an RTSP or IP camera here, or run the local camera agent on a showroom PC — its cameras appear automatically."
+            description="Add each showroom camera with its network address, then switch on “Use for records” so the camera agent on the showroom PC reads it."
             action={<Button variant="outline" onClick={() => setForm({ open: true, camera: null })}><Plus className="h-4 w-4" /> Add camera</Button>}
           />
         ) : (
@@ -158,7 +158,7 @@ export default function CamerasPage() {
         )}
         {rows && list.length > 0 && (
           <p className="border-t px-5 py-3 text-xs text-muted-foreground">
-            {CAMERA_ROLES.map((x) => `${x.label}: ${x.hint}.`).join(" ")} An inactive camera still streams but its plate reads are ignored. "Use for records" lets a camera agent read plates from the camera while it is online.
+            {CAMERA_ROLES.map((x) => `${x.label}: ${x.hint}.`).join(" ")} An inactive camera's plate reads are ignored. "Use for records" hands the camera to a camera agent: it connects to the camera, reads plates and sends the live view.
           </p>
         )}
       </SectionCard>
@@ -205,7 +205,7 @@ function RecordsToggle({ row: r, isAdmin, agents, onRecords }) {
     <div className="space-y-1.5">
       <label
         className="flex items-center gap-2 text-sm text-muted-foreground"
-        title={direct ? "A camera agent reads plates from this camera while it is online" : "Only cameras added with a camera URL can be used for records"}
+        title={direct ? "A camera agent connects to this camera, reads plates and sends the live view" : "Only cameras added with a camera URL can be used for records"}
       >
         <Switch
           checked={on}
@@ -230,7 +230,11 @@ function RecordsToggle({ row: r, isAdmin, agents, onRecords }) {
         <div className="truncate font-mono text-xs text-muted-foreground">{r.record_agent_id}</div>
       )}
       {on && r.status !== "online" && (
-        <div className="text-xs text-warning">Agent will start when this camera is online</div>
+        <div className="text-xs text-warning">
+          {agents.find((a) => a.agent_id === r.record_agent_id)?.status === "online"
+            ? "Waiting for the agent to get a picture from this camera"
+            : "Start the camera agent on the showroom PC"}
+        </div>
       )}
     </div>
   );
