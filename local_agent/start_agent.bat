@@ -10,5 +10,5 @@ if not exist ".venv\Scripts\activate.bat" (
 call .venv\Scripts\activate.bat
 if not exist "logs" mkdir logs
 
-echo Starting Vashu Local Camera Agent — press Ctrl+C to stop.
+echo Starting Vashu Local Camera Agent - press Ctrl+C to stop.
 python agent.py %*

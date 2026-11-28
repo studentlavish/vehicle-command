@@ -11,19 +11,25 @@ Camera → Local Agent → outbound WSS → Vashu Cloud → CameraManager → Ca
 
 ## Install (Windows 10 / 11)
 
+Needs **64-bit Python 3.10–3.13** (3.12 recommended, from python.org — tick
+*Add python.exe to PATH*) and about 2 GB of free disk space.
+
 ```bat
 install_agent.bat
 ```
 
-The installer creates `.venv`, installs `requirements.txt`, and copies
-`.env.example` → `.env` if missing.
+The installer creates `.venv`, installs the agent packages, copies
+`.env.example` → `.env` if missing, and then runs `install_ocr.bat`, which
+installs the offline plate-recognition models (a large download; re-running
+either script is safe).
 
 Edit `.env` and set at minimum:
 
 ```
-VASHU_AGENT_WS_URL=wss://vehicle-command-17.emergent.host/api/agent/ws
+VASHU_AGENT_WS_URL=wss://<your dashboard domain>/api/agent/ws
 VASHU_AGENT_ID=showroom-pc-01
-VASHU_AGENT_SECRET=<the secret set on the cloud backend>
+VASHU_AGENT_SECRET=<the secret shown when you registered the agent>
+ENABLE_LOCAL_DETECTION=true
 ```
 
 Cameras are not set in `.env`. Add them on the portal's **Cameras** page
@@ -122,7 +128,8 @@ secret) are never logged.
 ## Number-plate recognition (free, offline)
 
 ```bash
-./install_ocr.sh                          # one time — installs everything below
+install_ocr.bat                           # Windows (install_agent.bat already runs it)
+./install_ocr.sh                          # macOS / Linux — one time, installs everything below
 ```
 
 | Stage | Engine | Licence | Cost |

@@ -2,7 +2,7 @@
 rem Installs the camera agent as a Windows service that starts at boot and
 rem restarts itself if it ever stops. Run from an Administrator command prompt.
 rem
-rem Needs NSSM (https://nssm.cc) — put nssm.exe on PATH or next to this file.
+rem Needs NSSM (https://nssm.cc) - put nssm.exe on PATH or next to this file.
 rem Usage:   install_service.bat            install + start
 rem          install_service.bat remove     stop + uninstall
 setlocal
